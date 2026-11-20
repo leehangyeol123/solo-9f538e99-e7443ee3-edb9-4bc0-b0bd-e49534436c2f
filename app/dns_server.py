@@ -1,7 +1,8 @@
 """UDP authoritative DNS server for svc.test., backed by the snapshot holder.
 
 Each request captures the current Snapshot once and resolves its entire
-alias chain against it, so a response never mixes data from two versions.
+alias chain against it, so a response never mixes data from two versions and
+always contains the complete address set of a single round-robin round.
 Publishing never blocks or interrupts serving: the swap is a reference
 assignment and old snapshots stay alive for in-flight queries."""
 

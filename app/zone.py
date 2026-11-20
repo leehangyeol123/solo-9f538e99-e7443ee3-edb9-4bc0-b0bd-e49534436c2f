@@ -172,21 +172,107 @@ def flatten_records(records):
     return rows
 
 
+def _ip_sort_key(ip):
+    """Canonical order for A addresses: numeric IPv4, then text fallback.
+
+    Rotation must not depend on the order records happen to be written in a
+    zone version, otherwise publishing the same address set in a different
+    order could make one address come up first twice in the same round."""
+    try:
+        return (0, int(ipaddress.IPv4Address(ip)))
+    except ValueError:  # pragma: no cover - stored data is validated on publish
+        return (1, ip)
+
+
+def _canonical_addresses(addresses):
+    return tuple(sorted(set(addresses), key=_ip_sort_key))
+
+
+class Round:
+    """Thread-safe rotation position for one final target name.
+
+    All responses that carry the A set of the same final target share one
+    Round (a query for the target itself and every CNAME alias ending there).
+    Taking a position is atomic, so N concurrent answers for an N-address
+    target put each address first exactly once per round.
+
+    Round objects are shared between successive snapshots whose address set
+    for that name is unchanged; a changed set gets a fresh Round. An in-flight
+    query holds the snapshot it captured, therefore it advances the Round of
+    that snapshot only and can never move the round of a newly published
+    address set."""
+
+    __slots__ = ("size", "_lock", "_next")
+
+    def __init__(self, size):
+        self.size = size
+        self._lock = threading.Lock()
+        self._next = 0
+
+    def take(self):
+        with self._lock:
+            pos = self._next
+            self._next = (self._next + 1) % self.size
+            return pos
+
+    def peek(self):
+        """Read the next position without advancing the round."""
+        with self._lock:
+            return self._next
+
+
 class Snapshot:
     """Immutable view of one published version. A query resolves its whole
     alias chain against the single Snapshot instance captured at query start,
-    so the chain and the final A address always come from the same version."""
+    so the chain and the final A address always come from the same version.
 
-    __slots__ = ("version_id", "created_at", "records")
+    `previous` is the snapshot that was serving when this version was built.
+    For every name whose A address *set* is unchanged, the rotation Round is
+    carried over (TTL and record-order changes included); a changed set starts
+    a new Round."""
 
-    def __init__(self, version_id, created_at, records):
+    __slots__ = ("version_id", "created_at", "records", "rounds")
+
+    def __init__(self, version_id, created_at, records, previous=None):
         self.version_id = version_id
         self.created_at = created_at
-        # freeze: A lists become tuples, structure is never mutated afterwards
-        self.records = {
-            name: {"A": tuple(rec["A"]), "CNAME": rec["CNAME"], "ttl": rec["ttl"]}
-            for name, rec in records.items()
-        }
+        prev_records = previous.records if previous is not None else {}
+        prev_rounds = previous.rounds if previous is not None else {}
+
+        frozen = {}
+        rounds = {}
+        for name, rec in records.items():
+            # canonical order: rotation must not depend on write order
+            addrs = _canonical_addresses(rec["A"])
+            frozen[name] = {"A": addrs, "CNAME": rec["CNAME"], "ttl": rec["ttl"]}
+            if not addrs:
+                continue
+            old = prev_records.get(name)
+            # an unchanged address *set* keeps rotating from where it was;
+            # TTL / record-order changes do not reset the round
+            same_set = old is not None and set(old["A"]) == set(addrs)
+            rnd = prev_rounds.get(name) if same_set else None
+            if rnd is None or rnd.size != len(addrs):
+                rnd = Round(len(addrs))
+            rounds[name] = rnd
+        self.records = frozen
+        self.rounds = rounds
+
+    def next_a_order(self, name):
+        """Rotated A address tuple for one answer: complete set, new head.
+
+        The head walks the canonical order one address per answer, so each
+        round (len(addresses) answers) has every address first exactly once.
+        """
+        addrs = self.records[name]["A"]
+        pos = self.rounds[name].take() % len(addrs)
+        return addrs[pos:] + addrs[:pos]
+
+    def peek_a_order(self, name):
+        """The order the next answer would use, without consuming the round."""
+        addrs = self.records[name]["A"]
+        pos = self.rounds[name].peek() % len(addrs)
+        return addrs[pos:] + addrs[:pos]
 
     def zone_text(self):
         lines = []
@@ -199,7 +285,7 @@ class Snapshot:
         return "\n".join(lines)
 
 
-def snapshot_from_rows(version_id, created_at, rows):
+def snapshot_from_rows(version_id, created_at, rows, previous=None):
     """Rebuild a Snapshot from stored rows (name, rtype, value, ttl)."""
     records = {}
     for name, rtype, value, ttl in rows:
@@ -208,7 +294,55 @@ def snapshot_from_rows(version_id, created_at, rows):
             rec["A"].append(value)
         else:
             rec["CNAME"] = value
-    return Snapshot(version_id, created_at, records)
+    return Snapshot(version_id, created_at, records, previous=previous)
+
+
+def a_address_set(records, name):
+    """Normalized A address set for `name`, or None when there is no A data.
+
+    Works for both a parsed candidate version and a Snapshot: their record
+    mappings share the same shape."""
+    rec = records.get(name)
+    if rec is None or not rec["A"]:
+        return None
+    return frozenset(rec["A"])
+
+
+def validate_keep_target(raw_name, candidate_records, serving):
+    """Validate an operator-pinned "must keep rotating" target.
+
+    When the publish form names a target, its A address set in the candidate
+    version must match the set of the version actually serving at the moment
+    this publish takes effect, and both sides must hold A records for it.
+    Otherwise the whole candidate is rejected, so an accidental change cannot
+    silently reset a round while someone is troubleshooting. `serving` is a
+    Snapshot or None. Returns a list of human-readable errors.
+    """
+    if not (raw_name or "").strip():
+        return []
+    try:
+        name = fqdn(raw_name)
+    except ValueError as exc:
+        return [f"必须续轮的目标名无效：{exc}"]
+
+    candidate = a_address_set(candidate_records, name)
+    if candidate is None:
+        return [f"必须续轮的目标 {name} 在候选版本中没有 A 记录，整版拒绝"]
+
+    serving_records = serving.records if serving is not None else None
+    if not serving_records:
+        return [f"必须续轮的目标 {name} 当前没有在服版本可供对照，整版拒绝"]
+    current = a_address_set(serving_records, name)
+    if current is None:
+        return [f"必须续轮的目标 {name} 在在服版本中没有 A 记录，整版拒绝"]
+    if candidate != current:
+        return [
+            f"必须续轮的目标 {name} 的地址集合已变化："
+            f"候选 {sorted(candidate, key=_ip_sort_key)}，"
+            f"在服 {sorted(current, key=_ip_sort_key)}；"
+            "为保证轮次连续，整版拒绝"
+        ]
+    return []
 
 
 class SnapshotHolder:
@@ -216,19 +350,23 @@ class SnapshotHolder:
 
     Publishing swaps the reference only after the SQLite transaction has
     committed; in-flight queries keep using the snapshot they captured, so
-    service never pauses and never mixes versions."""
+    service never pauses and never mixes versions.
+
+    Reads are a single attribute load: DNS queries never take a lock, never
+    touch the database, and never wait for a snapshot to be prepared."""
+
+    __slots__ = ("_snap",)
 
     def __init__(self):
-        self._lock = threading.Lock()
         self._snap = None
 
     def get(self):
-        with self._lock:
-            return self._snap
+        return self._snap
 
     def set(self, snap):
-        with self._lock:
-            self._snap = snap
+        # a plain reference assignment: queries either see the old complete
+        # snapshot or the new complete snapshot, never a partial one
+        self._snap = snap
 
 
 def resolve(snapshot, qname, qtype):
@@ -264,6 +402,9 @@ def resolve(snapshot, qname, qtype):
             continue
         if rec["A"]:
             if qtype in ("A", "ANY"):
-                answers.extend((node, "A", ip, rec["ttl"]) for ip in rec["A"])
+                # every answer that carries A advances the round of its final
+                # target; the full address set is returned, head rotated
+                ordered = snapshot.next_a_order(node)
+                answers.extend((node, "A", ip, rec["ttl"]) for ip in ordered)
             return "NOERROR", answers
         return "NOERROR", answers  # pragma: no cover

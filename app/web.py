@@ -9,7 +9,14 @@ from fastapi import FastAPI, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from .deps import runtime
-from .zone import Snapshot, ZoneError, flatten_records, fqdn, parse_zone_text
+from .zone import (
+    Snapshot,
+    ZoneError,
+    flatten_records,
+    fqdn,
+    parse_zone_text,
+    validate_keep_target,
+)
 
 app = FastAPI(title="svc.test. zone publisher", docs_url=None, redoc_url=None)
 
@@ -63,14 +70,40 @@ def records_table(snap):
     rows = []
     for name in sorted(snap.records):
         rec = snap.records[name]
-        for ip in rec["A"]:
-            rows.append(f"<tr><td>{esc(name)}</td><td>A</td><td>{esc(ip)}</td><td>{rec['ttl']}</td></tr>")
+        n = len(rec["A"])
+        preview = snap.peek_a_order(name) if n else ()
+        pos = snap.rounds[name].peek() % n if n > 1 else 0
+        for i, ip in enumerate(preview):
+            marks = ""
+            if i == 0 and n > 1:
+                marks = (f" <span class='muted'>（下一条回包首位，本轮 {pos + 1}/{n}）</span>")
+            rows.append(
+                f"<tr><td>{esc(name)}</td><td>A</td><td>{esc(ip)}{marks}</td>"
+                f"<td>{rec['ttl']}</td><td><a href='/query?name={esc(name)}&qtype=A'>查询</a></td></tr>"
+            )
         if rec["CNAME"]:
             rows.append(
-                f"<tr><td>{esc(name)}</td><td>CNAME</td><td>{esc(rec['CNAME'])}</td><td>{rec['ttl']}</td></tr>"
+                f"<tr><td>{esc(name)}</td><td>CNAME</td><td>{esc(rec['CNAME'])}</td>"
+                f"<td>{rec['ttl']}</td>"
+                f"<td><a href='/query?name={esc(name)}&qtype=A'>查询</a></td></tr>"
             )
-    body = "".join(rows) or "<tr><td colspan=4 class='muted'>(空区域)</td></tr>"
-    return ("<table><tr><th>名称</th><th>类型</th><th>值</th><th>TTL</th></tr>" + body + "</table>")
+    body = "".join(rows) or "<tr><td colspan=5 class='muted'>(空区域)</td></tr>"
+    return ("<table><tr><th>名称</th><th>类型</th><th>值（下一条回包次序）</th>"
+            "<th>TTL</th><th>真实查询</th></tr>" + body + "</table>")
+
+
+def publish_form(zone_text, note="", keep_rotating=""):
+    return f"""<form method="post" action="/publish">
+  <p class="muted">每行一条：<code>名称 A|CNAME 值 [TTL]</code>，# 为注释。
+  CNAME 只能指向本区域内已定义的名称，循环或悬空将整版拒绝。</p>
+  <textarea name="zone_text" rows="12">{esc(zone_text)}</textarea>
+  <p><input type="text" name="note" value="{esc(note)}" placeholder="备注（可选）"></p>
+  <p><input type="text" name="keep_rotating" value="{esc(keep_rotating)}"
+     placeholder="必须续轮的目标名（可选，如 web）"></p>
+  <p class="muted">填写目标名时，其 A 地址集合必须与发布生效时在服版本完全一致，
+  否则整版拒绝；用于排查期间发布其他改动时保证该目标的轮次连续。</p>
+  <button type="submit">校验并发布</button>
+</form>"""
 
 
 def index_body(msg="", err=""):
@@ -105,13 +138,7 @@ def index_body(msg="", err=""):
 </form>
 
 <h2>发布新版（整版提交，校验/写入任一失败则整版拒绝）</h2>
-<form method="post" action="/publish">
-  <p class="muted">每行一条：<code>名称 A|CNAME 值 [TTL]</code>，# 为注释。
-  CNAME 只能指向本区域内已定义的名称，循环或悬空将整版拒绝。</p>
-  <textarea name="zone_text" rows="12">{esc(prefill)}</textarea>
-  <p><input type="text" name="note" placeholder="备注（可选）"></p>
-  <button type="submit">校验并发布</button>
-</form>
+{publish_form(prefill)}
 
 <h2>版本历史</h2>
 {versions_table()}
@@ -124,30 +151,55 @@ def index(msg: str = ""):
 
 
 @app.post("/publish", response_class=HTMLResponse)
-def publish(zone_text: str = Form(...), note: str = Form("")):
+def publish(
+    zone_text: str = Form(...),
+    note: str = Form(""),
+    keep_rotating: str = Form(""),
+):
+    keep_rotating = (keep_rotating or "").strip()
     # 1) validate the whole candidate version; reject entirely on any problem
     try:
         parsed = parse_zone_text(zone_text)
     except ZoneError as exc:
-        body = ("<div class='err'>校验失败，整版已拒绝，当前版本不受影响：\n"
-                + esc("\n".join(exc.errors)) + "</div>"
-                + "<p><a href='/'>返回</a></p>")
-        return page(body, title="校验失败", status_code=400)
+        return page(keep_error_body(zone_text, note, keep_rotating, exc.errors),
+                    title="校验失败", status_code=400)
 
     rows = flatten_records(parsed)
-    # 2) single atomic transaction; on write failure the old version stays current
+    # 2) all changes to "what is serving" happen under one lock, so the
+    #    keep-target check and the commit are ordered exactly as they take
+    #    effect even when several publishes race from the web UI
     with runtime.publish_lock:
+        serving = runtime.holder.get()
+        if keep_rotating:
+            problems = validate_keep_target(keep_rotating, parsed, serving)
+            if problems:
+                return page(
+                    keep_error_body(zone_text, note, keep_rotating, problems),
+                    title="必须续轮校验失败",
+                    status_code=400,
+                )
+        # 3) single atomic transaction; on write failure the old version
+        #    (and its rotation rounds) stays current, untouched
         try:
             vid, created = runtime.store.publish(rows, note=note.strip())
         except Exception as exc:  # sqlite3.Error or IO failure
             print(f"publish write failed: {exc!r}", file=sys.stderr)
             body = (f"<div class='err'>写入失败（{esc(type(exc).__name__)}: {esc(exc)}），\n"
-                    "整版未提交，当前版本继续生效。</div>"
+                    "整版未提交，当前版本与轮次继续生效。</div>"
                     "<p><a href='/'>返回</a></p>")
             return page(body, title="写入失败", status_code=500)
-        # 3) commit succeeded: swap the in-memory snapshot for new queries
-        runtime.holder.set(Snapshot(vid, created, parsed))
+        # 4) commit succeeded: swap the in-memory snapshot for new queries.
+        #    Address sets that did not change keep their round; nothing here
+        #    blocks DNS, which only ever reads the reference.
+        runtime.holder.set(Snapshot(vid, created, parsed, previous=serving))
     return RedirectResponse(url=f"/?msg=已发布版本+v{vid}", status_code=303)
+
+
+def keep_error_body(zone_text, note, keep_rotating, errors):
+    return ("<div class='err'>整版已拒绝，当前版本与轮次不受影响：\n"
+            + esc("\n".join(errors)) + "</div>"
+            + "<h2>重新提交</h2>" + publish_form(zone_text, note, keep_rotating)
+            + "<p><a href='/'>返回</a></p>")
 
 
 @app.get("/query", response_class=HTMLResponse)

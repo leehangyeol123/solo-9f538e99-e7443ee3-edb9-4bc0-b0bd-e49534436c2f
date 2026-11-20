@@ -27,8 +27,11 @@ def load_current_into_holder():
     if current is None:
         log("no published version in database yet")
         return
+    previous = runtime.holder.get()
     runtime.holder.set(
-        snapshot_from_rows(current["id"], current["created_at"], current["rows"])
+        snapshot_from_rows(
+            current["id"], current["created_at"], current["rows"], previous=previous
+        )
     )
     log(f"loaded current version v{current['id']} "
         f"({len(current['rows'])} records) from database")
@@ -42,11 +45,15 @@ def refresh_loop():
     while True:
         time.sleep(runtime.refresh_interval)
         try:
-            vid = runtime.store.current_version_id()
-            snap = runtime.holder.get()
-            if vid is not None and (snap is None or snap.version_id != vid):
-                log(f"refresh: DB current version is v{vid}, reloading snapshot")
-                load_current_into_holder()
+            # serialized with publishes so the reload always reflects the
+            # same order in which versions actually took effect (and never
+            # races a snapshot swap mid-publish)
+            with runtime.publish_lock:
+                vid = runtime.store.current_version_id()
+                snap = runtime.holder.get()
+                if vid is not None and (snap is None or snap.version_id != vid):
+                    log(f"refresh: DB current version is v{vid}, reloading snapshot")
+                    load_current_into_holder()
         except Exception as exc:  # keep serving the in-memory snapshot
             log(f"refresh: {exc!r}")
 

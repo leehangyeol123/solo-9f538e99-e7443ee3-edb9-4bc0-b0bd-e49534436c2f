@@ -10,6 +10,12 @@ Covers:
   5. consistency: answers during concurrent publishes never mix versions
   6. write failure: old version keeps serving, DB untouched, recovery works
   7. restart: committed version is reloaded, no partial data
+  8. A round-robin: real UDP answers rotate the full address set; a round
+     gives every address the first slot exactly once; aliases share the round
+     of their final target; unchanged sets (TTL / record-order edits) keep
+     rotating and changed sets start over
+  9. pinned keep-rotating target: set changes rejected wholesale, concurrent
+     publishes judged in actual effect order, failed publish keeps the round
 
 Run with the project venv python:  /tmp/testvenv/bin/python tests/e2e_test.py
 """
@@ -29,7 +35,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from app.store import Store  # noqa: E402
-from app.zone import ZoneError, parse_zone_text  # noqa: E402
+from app.zone import (  # noqa: E402
+    Snapshot,
+    ZoneError,
+    parse_zone_text,
+    resolve,
+    snapshot_from_rows,
+)
 
 WEB = "http://127.0.0.1:18000"
 DNS_PORT = 15353
@@ -58,8 +70,16 @@ def answers_of(resp):
     )
 
 
-def publish(text, note=""):
-    return httpx.post(WEB + "/publish", data={"zone_text": text, "note": note}, timeout=10)
+def a_order(resp):
+    """A address strings in the order they appear in the real UDP reply."""
+    return [str(rr.rdata) for rr in resp.rr if dnslib.QTYPE[rr.rtype] == "A"]
+
+
+def publish(text, note="", keep_rotating="", timeout=10):
+    data = {"zone_text": text, "note": note}
+    if keep_rotating:
+        data["keep_rotating"] = keep_rotating
+    return httpx.post(WEB + "/publish", data=data, timeout=timeout)
 
 
 def wait_ready(proc, timeout=20):
@@ -148,6 +168,81 @@ def test_validation():
     check("unit: valid zone parses", set(ok) == {"web.svc.test.", "app.svc.test."})
 
 
+def snap(vid, text, previous=None):
+    return Snapshot(vid, "t", parse_zone_text(text), previous=previous)
+
+
+def first_addresses(s, qname, n):
+    out = []
+    for _ in range(n):
+        rcode, answers = resolve(s, qname, "A")
+        addrs = [v for _, t, v, _ in answers if t == "A"]
+        out.append(tuple(addrs))
+    return out
+
+
+def test_round_robin():
+    s = snap(1, "web A 10.0.0.10\nweb A 10.0.0.11\nweb A 10.0.0.12\n"
+                "api CNAME web\napp CNAME api\n")
+
+    # concurrent answers: every round of 3 puts each address first exactly once
+    results, lock = [], threading.Lock()
+
+    def worker():
+        local = first_addresses(s, "web.svc.test.", 90)
+        with lock:
+            results.extend(local)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    firsts = [r[0] for r in results]
+    check("unit: concurrent answers give each address first exactly once per round",
+          len(results) == 720 and all(firsts.count(ip) == 240 for ip in set(firsts)),
+          str({ip: firsts.count(ip) for ip in set(firsts)}))
+    base = ("10.0.0.10", "10.0.0.11", "10.0.0.12")
+    check("unit: every answer is the complete set in rotation order",
+          all(r in (base, base[1:] + base[:1], base[2:] + base[:2]) for r in results))
+
+    # alias queries share the round of the final target
+    seq = first_addresses(s, "app.svc.test.", 3)
+    check("unit: alias answer keeps full CNAME chain and complete A set",
+          all(set(r) == set(base) for r in seq)
+          and [r[0] for r in seq] == sorted(base))
+
+    # TTL / record-order edits with the same set continue the round
+    s1 = snap(1, "web A 10.0.0.11 60\nweb A 10.0.0.10 60\n")
+    before = first_addresses(s1, "web.svc.test.", 2)
+    s2 = snap(2, "web A 10.0.0.10 300\nweb A 10.0.0.11 300\n", previous=s1)
+    after = first_addresses(s2, "web.svc.test.", 2)
+    check("unit: unchanged set (ttl/order edits) continues the round",
+          [r[0] for r in before + after] == ["10.0.0.10", "10.0.0.11"] * 2,
+          str([r[0] for r in before + after]))
+
+    # changed set starts a new round; stale in-flight requests cannot advance it
+    s3 = snap(3, "web A 10.0.0.10\nweb A 10.0.0.99\n", previous=s2)
+    first_addresses(s2, "web.svc.test.", 7)  # stale snapshot keeps serving
+    fresh = first_addresses(s3, "web.svc.test.", 2)
+    check("unit: changed set starts a new round, old requests do not advance it",
+          [r[0] for r in fresh] == ["10.0.0.10", "10.0.0.99"], str(fresh))
+
+    # restart path: folding stored rows over the previous snapshot carries the
+    # round for an unchanged set, including rows re-read in DB order
+    s5 = snap(5, "web A 10.0.0.10\nweb A 10.0.0.11\n")
+    first_addresses(s5, "web.svc.test.", 1)  # leave the round mid-way (pos=1)
+    s6 = snapshot_from_rows(
+        6,
+        "t",
+        [("web.svc.test.", "A", "10.0.0.11", 120), ("web.svc.test.", "A", "10.0.0.10", 120)],
+        previous=s5,  # same {10, 11} set
+    )
+    resumed = first_addresses(s6, "web.svc.test.", 2)
+    check("unit: reloaded rows for an unchanged set continue the round",
+          [r[0] for r in resumed] == ["10.0.0.11", "10.0.0.10"], str(resumed))
+
+
 # ------------------------------------------------------------------ e2e flow
 def main():
     tmp = tempfile.mkdtemp(prefix="zonedns-e2e-")
@@ -156,6 +251,7 @@ def main():
 
     test_store_atomicity(tmp)
     test_validation()
+    test_round_robin()
 
     proc = start_app(db)
     try:
@@ -306,7 +402,163 @@ def main():
         check("e2e: publish works again after recovery", r.status_code == 303,
               f"got {r.status_code}")
 
-        # 8. restart: committed version is reloaded; nothing partial appears
+        # 8. round-robin over real UDP: full set, head rotates, one round =
+        #    every address first exactly once; aliases share the target round
+        rr_zone = "web A 10.1.0.1 60\nweb A 10.1.0.2 60\nweb A 10.1.0.3 60\n" \
+                  "api CNAME web\napp CNAME api\n"
+        r = publish(rr_zone, note="rr")
+        check("e2e: publish round-robin zone -> 303", r.status_code == 303,
+              f"got {r.status_code}")
+        set_rr = {"10.1.0.1", "10.1.0.2", "10.1.0.3"}
+        direct = [a_order(dns_query("web.svc.test.", "A")) for _ in range(9)]
+        check("e2e: every UDP answer carries the complete A set",
+              all(set(o) == set_rr and len(o) == 3 for o in direct), str(direct[:2]))
+        check("e2e: each 3-answer round gives every address first exactly once",
+              sorted(o[0] for o in direct[:3]) == sorted(set_rr)
+              and sorted(o[0] for o in direct[3:6]) == sorted(set_rr)
+              and sorted(o[0] for o in direct[6:9]) == sorted(set_rr),
+              str([o[0] for o in direct]))
+        check("e2e: head is not stuck on one address",
+              len({o[0] for o in direct}) == 3, str([o[0] for o in direct]))
+
+        # aliases share the final target's round: 3 alias answers + 3 direct
+        # answers are exactly two rounds over the same address set
+        alias = [a_order(dns_query("app.svc.test.", "A")) for _ in range(3)]
+        combined = [o[0] for o in alias] + [o[0] for o in direct[:3]]
+        check("e2e: CNAME answer keeps full chain + complete rotated A set",
+              all(len(o) == 3 and set(o) == set_rr for o in alias), str(alias[:1]))
+        check("e2e: aliases and direct queries share one round for the target",
+              sorted(combined) == sorted(list(set_rr) * 2), str(combined))
+
+        # TTL and record-order edits with the same address set keep the round
+        srv = "web A 10.1.0.3 120\nweb A 10.1.0.1 120\nweb A 10.1.0.2 120\n" \
+              "api CNAME web\napp CNAME api\n"
+        before = [o[0] for o in (a_order(dns_query("web.svc.test.", "A")) for _ in range(3))]
+        r = publish(srv, note="ttl+order only")
+        check("e2e: TTL/order-only publish -> 303", r.status_code == 303)
+        after = [a_order(dns_query("web.svc.test.", "A"))[0] for _ in range(3)]
+        check("e2e: unchanged address set keeps rotating (no reset)",
+              sorted(before + after) == sorted(list(set_rr) * 2), f"{before} + {after}")
+
+        # a changed address set starts a fresh round
+        changed = "web A 10.1.0.1 60\nweb A 10.1.0.9 60\napi CNAME web\napp CNAME api\n"
+        r = publish(changed, note="changed set")
+        check("e2e: changed address set publish -> 303", r.status_code == 303)
+        fresh = [a_order(dns_query("web.svc.test.", "A")) for _ in range(2)]
+        check("e2e: changed address set starts a new round",
+              fresh[0][0] == "10.1.0.1" and fresh[1][0] == "10.1.0.9"
+              and all(set(o) == {"10.1.0.1", "10.1.0.9"} for o in fresh), str(fresh))
+
+        # 9. pinned keep-rotating target
+        base = "web A 10.2.0.1 60\nweb A 10.2.0.2 60\nsite CNAME web\n"
+        r = publish(base, note="pin base")
+        check("e2e: publish pinned-target base -> 303", r.status_code == 303)
+        head_before = a_order(dns_query("site.svc.test.", "A"))[0]
+
+        # a different target may change freely while the pinned one continues
+        other = base + "db A 10.3.0.7 60\ndb A 10.3.0.8 60\n"
+        r = publish(other, note="other change", keep_rotating="web")
+        check("e2e: unrelated change with unchanged pinned set -> 303",
+              r.status_code == 303, f"got {r.status_code}: {r.text[:200]}")
+        head_after = a_order(dns_query("site.svc.test.", "A"))[0]
+        check("e2e: pinned target keeps its round across unrelated publish",
+              head_after != head_before, f"{head_before} -> {head_after}")
+
+        # changing the pinned target's address set is rejected wholesale
+        cur_before = httpx.get(WEB + "/api/current", timeout=5).json()
+        bad = "web A 10.2.0.1 60\nweb A 10.2.0.99 60\nsite CNAME web\ndb A 10.3.0.7 60\n"
+        r = publish(bad, note="pinned set changed", keep_rotating="web")
+        check("e2e: pinned set change -> 400", r.status_code == 400,
+              f"got {r.status_code}")
+        check("e2e: pinned rejection page explains the reason",
+              "地址集合" in r.text and "整版拒绝" in r.text)
+        check("e2e: pinned rejection leaves current version untouched",
+              httpx.get(WEB + "/api/current", timeout=5).json() == cur_before)
+
+        # target missing from candidate / from serving version -> rejected
+        r = publish("web A 10.2.0.1 60\nweb A 10.2.0.2 60\nsite CNAME web\n",
+                    keep_rotating="db")
+        check("e2e: pinned target dropped from candidate -> 400",
+              r.status_code == 400 and "没有 A 记录" in r.text)
+        r = publish(bad, keep_rotating="10.9.9.9.svc.test.")
+        check("e2e: out-of-zone pinned target -> 400", r.status_code == 400)
+        # candidate has A for the pinned name, the serving version does not
+        r = publish(base + "fresh A 10.8.0.1 60\n", keep_rotating="fresh")
+        check("e2e: pinned target absent from serving version -> 400",
+              r.status_code == 400 and "在服版本中没有 A 记录" in r.text,
+              f"got {r.status_code}: {r.text[:200]}")
+
+        # concurrent publishes that keep the pinned set must all succeed and
+        # land one after another (snapshot order == commit order)
+        version_before_race = httpx.get(WEB + "/api/current", timeout=5).json()["version"]
+        race_ok = [
+            "web A 10.2.0.1 60\nweb A 10.2.0.2 60\nsite CNAME web\nnote A 10.4.0.%d 60\n" % i
+            for i in range(4)
+        ]
+        results = []
+
+        def racer(text, note):
+            results.append(publish(text, note=note, keep_rotating="web").status_code)
+
+        ts = [
+            threading.Thread(target=racer, args=(text, f"race-{i}"))
+            for i, text in enumerate(race_ok)
+        ]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check("e2e: concurrent pinned publishes all accepted", results == [303] * 4,
+              str(results))
+        check("e2e: each accepted race publish became exactly one version",
+              httpx.get(WEB + "/api/current", timeout=5).json()["version"]
+              == version_before_race + 4)
+
+        # write failure keeps the serving round intact, failed version is not
+        # published and does not advance anything
+        head_pre_fail = a_order(dns_query("site.svc.test.", "A"))[0]
+        os.rename(db, db + ".real")
+        os.mkdir(db)
+        try:
+            r = publish("web A 10.2.0.1 60\nweb A 10.2.0.2 60\nsite CNAME web\n",
+                        note="fail keeps round")
+            check("e2e: failed write with pinned target -> 500",
+                  r.status_code == 500, f"got {r.status_code}")
+            check("e2e: failed write page says round keeps serving",
+                  "轮次继续生效" in r.text or "当前版本继续生效" in r.text)
+        finally:
+            os.rmdir(db)
+            os.rename(db + ".real", db)
+        time.sleep(1.2)
+        head_post_fail = a_order(dns_query("site.svc.test.", "A"))[0]
+        check("e2e: failed publish leaves the serving round untouched",
+              head_post_fail != head_pre_fail, f"{head_pre_fail} -> {head_post_fail}")
+
+        # UI shows records in real reply order + the pinned-target field
+        page = httpx.get(WEB + "/", timeout=5)
+        check("e2e: UI lists current records, next head and pinned-target field",
+              page.status_code == 200 and "必须续轮的目标名" in page.text
+              and "本轮" in page.text and "下一条回包首位" in page.text)
+        # each page render performs exactly one real UDP query, so two
+        # consecutive renders must show the two rotations in DNS reply order
+        page_a = httpx.get(WEB + "/query", params={"name": "site", "qtype": "A"}, timeout=5)
+        page_b = httpx.get(WEB + "/query", params={"name": "site", "qtype": "A"}, timeout=5)
+
+        def shown_a(text):
+            out = []
+            for ln in text.splitlines():
+                if " IN A " not in ln:
+                    continue
+                out.append(ln.split(" IN A ")[1].split()[0].split("<")[0])
+            return out
+
+        seq = [shown_a(page_a.text), shown_a(page_b.text)]
+        check("e2e: web query page shows the reply in the server's order",
+              page_a.status_code == page_b.status_code == 200
+              and all(len(o) == 2 and set(o) == {"10.2.0.1", "10.2.0.2"} for o in seq)
+              and sorted(o[0] for o in seq) == ["10.2.0.1", "10.2.0.2"], str(seq))
+
+        # 10. restart: committed version is reloaded; nothing partial appears
         last = httpx.get(WEB + "/api/current", timeout=5).json()
         n_versions = len(httpx.get(WEB + "/api/versions", timeout=5).json())
     finally:
@@ -317,9 +569,10 @@ def main():
         cur = httpx.get(WEB + "/api/current", timeout=5).json()
         check("e2e: restart reloads last committed version",
               cur["version"] == last["version"], f"{cur['version']} != {last['version']}")
-        resp = dns_query("app.svc.test.", "A")
-        ip = [str(rr.rdata) for rr in resp.rr if dnslib.QTYPE[rr.rtype] == "A"]
-        check("e2e: restart serves reloaded version", ip == ["10.0.0.2"], str(ip))
+        resp = dns_query("site.svc.test.", "A")
+        ip = a_order(resp)
+        check("e2e: restart serves reloaded version",
+              sorted(ip) == ["10.2.0.1", "10.2.0.2"], str(ip))
         check("e2e: restart leaves no partial versions",
               len(httpx.get(WEB + "/api/versions", timeout=5).json()) == n_versions)
         r = httpx.get(WEB + "/", timeout=5)
